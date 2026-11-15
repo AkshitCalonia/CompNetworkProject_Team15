@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+key.pem
+cert.pem
+transfer_key.txt
+received_tcp/
+received_udp/
+*.log
+.DS_Store

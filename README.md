@@ -1,1 +1,104 @@
-# CompNetworkProject_Team15
+# Ferocious Fifteen: Secure File Transfer with TCP and UDP
+
+**CS 4220 / Fall 2026 | Project Option 1**
+
+Educational AI-assisted STARTER CODE. No original team implementation or tests are claimed until team members run, inspect and adapt it. Keep all tests on `127.0.0.1` (your own computer) or an instructor-approved isolated test network. Do not commit private keys or run attacks on campus/public systems.
+
+## Step 1: Install tools (Windows)
+
+Install Python 3.10+ from https://www.python.org/downloads/ (check **Add python.exe to PATH** if shown), Git from https://git-scm.com/downloads and Visual Studio Code from https://code.visualstudio.com/ . Open **PowerShell** in the folder with this README.
+
+Check Python: `py --version`. If `py` isn't available, try `python --version` and replace `py` below with `python`.
+
+## Step 2: Create a Python environment
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe setup_local.py
+```
+
+`setup_local.py` creates local TLS credentials and a secret UDP key. They are ignored by Git. **Never share or upload `key.pem` or `transfer_key.txt`.**
+
+## Step 3: TCP transfer (2 PowerShell windows)
+
+Open TWO PowerShell terminals in this project folder.
+
+Terminal 1 (server):
+```powershell
+.\.venv\Scripts\python.exe transfer.py tcp-server --host 127.0.0.1 --port 8443 --out received_tcp
+```
+
+Terminal 2 (client):
+```powershell
+.\.venv\Scripts\python.exe transfer.py tcp-client --host 127.0.0.1 --port 8443 --file sample.txt --cert cert.pem
+```
+
+The client should print `"verified": true`. The server writes `received_tcp/sample.txt`.
+Stop the server with **Ctrl+C** in Terminal 1.
+
+## Step 4: UDP transfer (2 PowerShell windows)
+
+Use a new pair of terminals or reuse the previous windows. In **each** terminal, run this command to load the SAME local secret key:
+
+```powershell
+$env:TRANSFER_KEY = (Get-Content .\transfer_key.txt -Raw).Trim()
+```
+
+Terminal 1 (server):
+```powershell
+.\.venv\Scripts\python.exe transfer.py udp-server --host 127.0.0.1 --port 8444 --out received_udp
+```
+
+Terminal 2 (client):
+```powershell
+.\.venv\Scripts\python.exe transfer.py udp-client --host 127.0.0.1 --port 8444 --file sample.txt
+```
+
+Client output should include `"retransmits": 0` on a clean loopback connection (may differ). The UDP server will print `"verified": true` if the received hash matches. UDP receiver file is named with an ID prefix, e.g. `received_udp/<id>_sample.txt`. Stop server with **Ctrl+C**.
+
+## Step 5: Check received file integrity
+
+```powershell
+.\.venv\Scripts\python.exe -c "import hashlib,pathlib; files=[pathlib.Path('sample.txt'),pathlib.Path('received_tcp/sample.txt'),*pathlib.Path('received_udp').glob('*_sample.txt')]; [(print(p,hashlib.sha256(p.read_bytes()).hexdigest())) for p in files]"
+```
+
+All hashes should be identical for a successful run. Make screenshots of commands and outcomes for project evidence, without secrets in the terminal.
+
+## Step 6: Upload to GitHub
+
+From the root of your **cloned** repository, copy `transfer.py`, `setup_local.py`, `requirements.txt`, `sample.txt`, `.gitignore`, `AI_USE.md` and this README into it; then:
+
+```powershell
+git status
+git add README.md transfer.py setup_local.py requirements.txt sample.txt .gitignore AI_USE.md
+git commit -m "Add initial TCP and UDP prototype scaffold"
+git push origin main
+```
+
+Check `git status` / `git diff --cached` before committing. If any secret or private file is staged, STOP and remove it from staging. Use GitHub Desktop or the GitHub website if command-line Git is unfamiliar.
+
+## Roles proposed (confirm as a team)
+- **Jace Tiguila:** TCP/TLS client/server and concurrent TCP clients.
+- **Kevin Fish:** UDP sequence/ACK/retry handling, secure packets and duplicate/replay rules.
+- **Akshit Calonia:** testing, reproducible comparisons, metrics and charts, integration, report/demo.
+
+## What remains for the final project
+
+This is NOT final-ready. Team must write/review the main networking code themselves. Requirements from instructor:
+- Define start/data/error/end protocol messages; handle TCP partial reads/writes and two concurrent clients.
+- UDP packets with numbering, ACKs, timeouts, retransmissions, duplicate/replay rejection, file assembly and authenticated encryption.
+- Automated tests, structured logs, scripts to reproduce results, and at least 6 documented tests.
+- Compare TCP and UDP under: 100 Mbit/s, 2 ms one-way delay, 0.1% loss; 30 Mbit/s, 15 ms, 1% loss; 10 Mbit/s, 60 ms, 1.5% loss.
+- Include packet loss, 3-second interruption (or sudden change), a second TCP transfer sharing the link, a safe modified/replayed packet test, and final SHA-256 file checks.
+- Repeat main comparison at least 5 times, report variation as well as time, goodput, overhead, recovery time, failures and fairness.
+- Keep full AI conversation logs plus `AI_USE.md`, citation/licensing records, and contributions.
+
+### Important prototype limitations
+- UDP uses **stop-and-wait**, so it's slower than TCP and has no sophisticated congestion control. That may be an acceptable baseline but needs team evaluation.
+- No traffic emulation, multi-client UDP scale test, interruption/replay test harness, automated performance graphs, or complete structured logging yet.
+- UDP server session handling and teardown need review, stronger final result signaling, and better bounds on state; review TLS certificate trust and do not reuse demo credentials.
+- Never describe initial code as wholly student-written. AI was used to scaffold this prototype.
+
+## Instructor guide
+See the class's `CSC4220_6220_Final_Project_Guide.docx`, Option 1 and common requirements. Note: only one-page midterm update (DOCX/PDF) is required for the midterm; code helps demonstrate progress and is for the eventual final deliverables.
