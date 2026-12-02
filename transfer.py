@@ -13,13 +13,31 @@ from pathlib import Path
 
 CHUNK = 900
 HEADER = struct.Struct('!I')
+# Protocol Messages for both TCP/TLS/UDP
+MSG_START = b'M'
+MSG_DATA  = b'D'
+MSG_END   = b'E'
+MSG_ACK   = b'A'
+MSG_ERROR = b'X'
+def records(path):
+    path = Path(path)
+    meta = json.dumps({'name': path.name, 'size': path.stat().st_size,
+                       'sha256': sha256(path)}).encode()
+    yield MSG_START + meta
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(CHUNK), b''):
+            yield MSG_DATA + block
+    yield MSG_END
 
+
+    
 def sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
         for block in iter(lambda: f.read(65536), b''):
             h.update(block)
     return h.hexdigest()
+
 
 def recv_exact(sock, n):
     chunks = []
@@ -46,29 +64,47 @@ def tcp_server(host, port, out, cert, private_key):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, private_key)
     def worker(conn):
+        dest = None
         try:
             with tls.wrap_socket(conn, server_side=True) as s:
-                meta = json.loads(recv_frame(s))
+                start = recv_frame(s)
+                if not start.startswith(MSG_START):
+                  send_frame(s, MSG_ERROR + b'expected START message')
+                  raise ValueError('expected START message')
+                meta = json.loads(start[1:])
                 name = os.path.basename(meta['name'])
                 size = int(meta['size'])
                 if not name or size < 0 or size > 200_000_000:
+                    send_frame(s, MSG_ERROR + b'invalid file metadata')
                     raise ValueError('invalid file metadata')
                 dest = Path(out) / name
                 with open(dest, 'wb') as f:
                     remaining = size
                     while remaining:
-                        block = recv_frame(s)
+                        frame = recv_frame(s)
+                        if not frame.startswith(MSG_DATA):
+                          send_frame(s, MSG_ERROR + b'expected DATA frame')
+                          raise ValueError('expected DATA frame')
+                        block = frame[1:]
                         if not block or len(block) > remaining:
-                            raise ValueError('invalid data frame')
+                          send_frame(s, MSG_ERROR + b'invalid data frame')
+                          raise ValueError('invalid data frame')
                         f.write(block)
                         remaining -= len(block)
+                if recv_frame(s) != MSG_END:
+                  send_frame(s, MSG_ERROR + b'expected END message')
+                  raise ValueError('expected END message')
                 matched = sha256(dest) == meta['sha256']
-                send_frame(s, json.dumps({'ok': matched}).encode())
-                print(json.dumps({'protocol': 'TCP', 'file': name, 'verified': matched}))
                 if not matched:
-                    dest.unlink(missing_ok=True)
+                  dest.unlink(missing_ok=True)
+                  send_frame(s, MSG_ERROR + b'sha256 mismatch')
+                else:
+                  send_frame(s, MSG_ACK)
+                print(json.dumps({'protocol': 'TCP', 'file': name, 'verified': matched}))
         except Exception as e:
-            print('TCP transfer rejected:', e)
+          if dest and dest.exists():
+              dest.unlink(missing_ok=True)
+          print('TCP transfer rejected:', e)
         finally:
             conn.close()
     with socket.socket() as s:
@@ -85,14 +121,15 @@ def tcp_client(host, port, path, cert):
     t0 = time.monotonic()
     with socket.create_connection((host, port), timeout=20) as raw:
         with ctx.wrap_socket(raw, server_hostname='localhost') as s:
-            send_frame(s, json.dumps({'name': path.name, 'size': path.stat().st_size,
-                                       'sha256': sha256(path)}).encode())
-            with path.open('rb') as f:
-                for block in iter(lambda: f.read(65536), b''):
-                    send_frame(s, block)
-            result = json.loads(recv_frame(s))
-    print(json.dumps({'protocol': 'TCP', 'verified': result['ok'],
-                      'seconds': round(time.monotonic() - t0, 3)}))
+            for rec in records(path):
+              send_frame(s, rec)
+            reply = recv_frame(s)
+            if reply.startswith(MSG_ERROR):
+              raise RuntimeError('TCP Server Error: ' + reply[1:].decode(errors='replace'))
+            if reply != MSG_ACK:
+              raise RuntimeError('Client Did Not receive ACK')
+    print(json.dumps({'protocol': 'TCP', 'verified': True,
+                    'seconds': round(time.monotonic() - t0, 3)}))
 
 def key_bytes():
     raw = os.environ.get('TRANSFER_KEY', '')
@@ -121,18 +158,11 @@ def udp_client(host, port, path):
     ack_aead = AESGCM(hashlib.sha256(key_bytes() + b'ACK').digest())
     path = Path(path)
     transfer_id = os.urandom(8)
-    meta = json.dumps({'name': path.name, 'size': path.stat().st_size,
-                       'sha256': sha256(path)}).encode()
-    def records():
-        yield b'M' + meta
-        with path.open('rb') as f:
-            for block in iter(lambda: f.read(CHUNK), b''):
-                yield b'D' + block
-        yield b'E'
+    
     t0 = time.monotonic(); retransmits = 0; total = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(.4)
-        for seq, data in enumerate(records()):
+        for seq, data in enumerate(records(path)):
             packet = udp_encrypt(aead, seq, data, transfer_id)
             for attempt in range(30):
                 s.sendto(packet, (host, port))
@@ -141,14 +171,17 @@ def udp_client(host, port, path):
                     if sender[0] != socket.gethostbyname(host) or sender[1] != port:
                         continue
                     nonce, body = udp_decrypt(ack_aead, ack)
-                    if nonce[:8] == transfer_id and nonce[8:] == struct.pack('!I', seq) and body == b'A':
-                        break
+                    if nonce[:8] == transfer_id and nonce[8:] == struct.pack('!I', seq):
+                      if body == MSG_ACK:
+                          break
+                      if body.startswith(MSG_ERROR):
+                          raise RuntimeError('UDP server error: ' + body[1:].decode(errors='replace'))
                 except (socket.timeout, ValueError):
                     pass
                 retransmits += 1
             else:
                 raise TimeoutError(f'UDP packet {seq} not acknowledged')
-            total += len(data) - 1 if data[:1] == b'D' else 0
+            total += len(data) - 1 if data[:1] == MSG_DATA else 0
     print(json.dumps({'protocol': 'UDP', 'seconds': round(time.monotonic() - t0, 3),
                       'bytes': total, 'retransmits': retransmits,
                       'note': 'Final ACK means server verified file hash'}))
@@ -156,6 +189,10 @@ def udp_client(host, port, path):
 def udp_server(host, port, out):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     aead = AESGCM(key_bytes())
+    ack_aead = AESGCM(hashlib.sha256(key_bytes() + b'ACK').digest())
+    def send_udp_error(seq, tid, addr, reason):
+      err_pkt = udp_encrypt(ack_aead, seq, MSG_ERROR + reason.encode(), tid)
+      s.sendto(err_pkt, addr)
     Path(out).mkdir(parents=True, exist_ok=True)
     sessions = {}  # keyed by client address + random transfer ID
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -182,30 +219,35 @@ def udp_server(host, port, out):
                 sid = (addr, tid)
                 state = sessions.get(sid)
                 if state is None:
-                    if seq != 0 or not data.startswith(b'M'):
-                        continue
-                    meta = json.loads(data[1:]); name = os.path.basename(meta['name'])
-                    size = int(meta['size'])
+                    if seq != 0 or not data.startswith(MSG_START):
+                      send_udp_error(seq, tid, addr, 'expected START packet at seq 0')
+                      continue
+                    meta = json.loads(data[1:])
+                    name = os.path.basename(meta['name']); size = int(meta['size'])
                     if not name or size < 0 or size > 200_000_000:
-                        continue
+                      send_udp_error(seq, tid, addr, 'invalid file metadata')
+                      continue
                     dest = Path(out) / (tid.hex() + '_' + name)
                     state = {'file': open(dest, 'wb'), 'path': dest, 'meta': meta,
                              'received': 0, 'next': 1, 'last': time.monotonic(), 'done': False}
                     sessions[sid] = state
                 elif seq == state['next'] and not state['done']:
-                    if data[:1] == b'D':
-                        if state['received'] + len(data[1:]) > int(state['meta']['size']):
-                            continue
-                        state['file'].write(data[1:]); state['received'] += len(data[1:]); state['next'] += 1
-                    elif data == b'E':
-                        state['file'].close()
-                        ok = state['received'] == int(state['meta']['size']) and sha256(state['path']) == state['meta']['sha256']
-                        print(json.dumps({'protocol': 'UDP', 'file': str(state['path']), 'verified': ok}))
-                        if not ok:
-                            state['path'].unlink(missing_ok=True)
-                            del sessions[sid]
-                            continue
-                        state['done'] = True; state['next'] += 1
+                  if data.startswith(MSG_DATA):
+                      if state['received'] + len(data[1:]) > int(state['meta']['size']):
+                          send_udp_error(seq, tid, addr, 'file size exceeded')
+                          state['file'].close(); state['path'].unlink(missing_ok=True); del sessions[sid]; continue
+                      state['file'].write(data[1:]); state['received'] += len(data[1:]); state['next'] += 1
+                  elif data == MSG_END:
+                      state['file'].close()
+                      ok = state['received'] == int(state['meta']['size']) and sha256(state['path']) == state['meta']['sha256']
+                      print(json.dumps({'protocol': 'UDP', 'file': str(state['path']), 'verified': ok}))
+                      if not ok:
+                          send_udp_error(seq, tid, addr, 'Hash(sha256) mismatch')
+                          state['path'].unlink(missing_ok=True); del sessions[sid]; continue
+                      state['done'] = True; state['next'] += 1
+                  else:
+                      send_udp_error(seq, tid, addr, 'unknown message type')
+                      continue
                 elif not (seq == state['next'] - 1):
                     # A packet older than the immediate duplicate is a replay and is rejected.
                     print('replay/out-of-order UDP packet rejected')
@@ -214,8 +256,7 @@ def udp_server(host, port, out):
                 # ACK encrypted with the same session+sequence nonce; ACKs use a different
                 # direction but share a nonce with data, so separate key derivation is needed.
                 # This starter avoids that nonce reuse by using a per-direction key below.
-                ack_key = hashlib.sha256(key_bytes() + b'ACK').digest()
-                ack = udp_encrypt(AESGCM(ack_key), seq, b'A', tid)
+                ack = udp_encrypt(ack_aead, seq, MSG_ACK, tid)
                 s.sendto(ack, addr)
             except (ValueError, KeyError, TypeError, UnicodeError) as e:
                 print('UDP packet rejected:', e)
