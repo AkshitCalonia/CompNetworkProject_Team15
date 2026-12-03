@@ -87,7 +87,7 @@ Check `git status` / `git diff --cached` before committing. If any secret or pri
 
 This is NOT final-ready. Team must write/review the main networking code themselves. Requirements from instructor:
 - ~~Define start/data/error/end protocol messages; handle TCP partial reads/writes and two concurrent clients.~~(Done 12/1/2026)
-- UDP packets with numbering, ACKs, timeouts, retransmissions, duplicate/replay rejection, file assembly and authenticated encryption.
+- ~~UDP packets with numbering, ACKs, timeouts, retransmissions, duplicate/replay rejection, file assembly and authenticated encryption.~~
 - Automated tests, structured logs, scripts to reproduce results, and at least 6 documented tests.
 - Compare TCP and UDP under: 100 Mbit/s, 2 ms one-way delay, 0.1% loss; 30 Mbit/s, 15 ms, 1% loss; 10 Mbit/s, 60 ms, 1.5% loss.
 - Include packet loss, 3-second interruption (or sudden change), a second TCP transfer sharing the link, a safe modified/replayed packet test, and final SHA-256 file checks.
