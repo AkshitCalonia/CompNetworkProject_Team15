@@ -77,7 +77,7 @@ def tcp_server(host, port, out, cert, private_key):
                 if not name or size < 0 or size > 200_000_000:
                     send_frame(s, MSG_ERROR + b'invalid file metadata')
                     raise ValueError('invalid file metadata')
-                dest = Path(out) / name
+                dest = Path(out) / f"{os.urandom(8).hex()}_{name}"
                 with open(dest, 'wb') as f:
                     remaining = size
                     while remaining:
