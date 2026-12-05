@@ -11,7 +11,10 @@ import ssl
 import struct
 import time
 from pathlib import Path
+from cryptography.exceptions import InvalidTag
 CHUNK = 900
+MAX_UDP_SESSIONS = 64      # cap on simultaneous UDP transfers (bounds server memory and open files)
+UDP_SESSION_TIMEOUT = 30   # seconds of silence before a UDP session is dropped
 HEADER = struct.Struct('!I')
 # Protocol Messages for both TCP/TLS/UDP
 MSG_START = b'M'
@@ -185,7 +188,11 @@ def udp_decrypt(aead, raw):
     if len(raw) < 28:
         raise ValueError('short packet')
     nonce = raw[:12]
-    return nonce, aead.decrypt(nonce, raw[12:], b'file-transfer-v1')
+    try:
+        return nonce, aead.decrypt(nonce, raw[12:], b'file-transfer-v1')
+    except InvalidTag:
+        # Tampered, corrupted or wrong-key packet: callers already drop ValueError.
+        raise ValueError('authentication failed (modified or forged packet)')
 
 def udp_client(host, port, path, delay=0.0, speed=0.0, loss=0.0, interrupt=0.0):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -245,23 +252,27 @@ def udp_server(host, port, out):
       s.sendto(err_pkt, addr)
     Path(out).mkdir(parents=True, exist_ok=True)
     sessions = {}  # keyed by client address + random transfer ID
+    def reap_sessions():
+        now = time.monotonic()
+        for sid, state in list(sessions.items()):
+            if now - state['last'] > UDP_SESSION_TIMEOUT:
+                if not state['done']:
+                    state['file'].close()
+                    state['path'].unlink(missing_ok=True)
+                    print("Incomplete UDP transfer removed")
+                del sessions[sid]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind((host, port)); s.settimeout(2)
         print('UDP/AES-GCM listening', host, port)
+        last_reap = time.monotonic()
         while True:
+            # Sweep on a timer too, not only when idle, so a busy server still frees stale sessions.
+            if time.monotonic() - last_reap > 2:
+                reap_sessions(); last_reap = time.monotonic()
             try:
                 raw, addr = s.recvfrom(4096)
             except socket.timeout:
-                now = time.monotonic()
-
-                for sid, state in list(sessions.items()):
-                    if now - state['last'] > 30:
-                        if not state['done']:
-                            state['file'].close()
-                            state['path'].unlink(missing_ok=True)
-                            print("Incomplete UDP transfer removed")
-                        del sessions[sid]
-
+                reap_sessions(); last_reap = time.monotonic()
                 continue
             try:
                 nonce, data = udp_decrypt(aead, raw)
@@ -276,6 +287,9 @@ def udp_server(host, port, out):
                     name = os.path.basename(meta['name']); size = int(meta['size'])
                     if not name or size < 0 or size > 200_000_000:
                       send_udp_error(seq, tid, addr, 'invalid file metadata')
+                      continue
+                    if len(sessions) >= MAX_UDP_SESSIONS:
+                      send_udp_error(seq, tid, addr, 'server busy: too many active transfers')
                       continue
                     dest = Path(out) / (tid.hex() + '_' + name)
                     state = {'file': open(dest, 'wb'), 'path': dest, 'meta': meta,
@@ -300,7 +314,7 @@ def udp_server(host, port, out):
                       continue
                 elif not (seq == state['next'] - 1):
                     # A packet older than the immediate duplicate is a replay and is rejected.
-                    print('replay/out-of-order UDP packet rejected')
+                    print('Replayed Packet Detected! (replay/out-of-order UDP packet rejected)')
                     continue
                 state['last'] = time.monotonic()
                 # ACK encrypted with the same session+sequence nonce; ACKs use a different

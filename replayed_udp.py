@@ -97,6 +97,95 @@ class TestUDPReplay(unittest.TestCase):
 
             self.assertIn("Replayed Packet Detected!", out)
 
+    def start_server(self, port):
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(self.program_path), "udp-server", "--port", str(port)],
+            cwd=self.base,
+            env=os.environ.copy(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,)
+        time.sleep(0.3)
+        return proc
+
+    def finish_server(self, proc):
+        self.stop_server(proc)
+        out = proc.stdout.read() if proc.stdout else ""
+        if proc.stdout:
+            proc.stdout.close()
+        return out
+
+    def start_packet(self, tid, data):
+        meta = json.dumps({
+            "name": "t.txt",
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),}).encode()
+        return self.encrypt_pkt(tid, 0, b"M" + meta)
+
+    def test_03_udp_modified_packet(self):
+        port = 8451
+        udp_server = self.start_server(port)
+        tid = os.urandom(8)
+        data = b"tamper check"
+        pkt0 = self.start_packet(tid, data)
+        pkt1 = self.encrypt_pkt(tid, 1, b"D" + data)
+        pkt2 = self.encrypt_pkt(tid, 2, b"E")
+
+        def flip(pkt, index):
+            b = bytearray(pkt)
+            b[index] ^= 0xFF
+            return bytes(b)
+
+        out = ""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(0.5)
+                addr = ("127.0.0.1", port)
+
+                # Modified auth tag, modified ciphertext, modified nonce, truncated packet:
+                # the server must drop each one silently (no ACK) and keep running.
+                for bad in (flip(pkt0, len(pkt0) - 1), flip(pkt0, 14), flip(pkt0, 3), pkt0[:20]):
+                    s.sendto(bad, addr)
+                    with self.assertRaises(socket.timeout):
+                        s.recvfrom(4096)
+                self.assertIsNone(udp_server.poll(), "server crashed on a modified packet")
+
+                # The real transfer still works afterwards.
+                for pkt in (pkt0, pkt1, pkt2):
+                    s.sendto(pkt, addr)
+                    s.recvfrom(4096)
+        finally:
+            alive = udp_server.poll() is None
+            out = self.finish_server(udp_server)
+
+        self.assertTrue(alive, f"server died:\n{out}")
+        self.assertIn("authentication failed", out)
+        self.assertIn('"verified": true', out)
+
+    def test_04_udp_session_cap(self):
+        port = 8452
+        udp_server = self.start_server(port)
+        ack_aead = AESGCM(hashlib.sha256(bytes.fromhex(self.hex_key) + b"ACK").digest())
+        out = ""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(1.0)
+                addr = ("127.0.0.1", port)
+                for _ in range(64):
+                    s.sendto(self.start_packet(os.urandom(8), b"x"), addr)
+                    s.recvfrom(4096)
+
+                # Session 65 must be refused with an authenticated error, not accepted.
+                s.sendto(self.start_packet(os.urandom(8), b"x"), addr)
+                reply, _ = s.recvfrom(4096)
+                body = ack_aead.decrypt(reply[:12], reply[12:], b"file-transfer-v1")
+                self.assertTrue(body.startswith(b"X"))
+                self.assertIn(b"too many", body)
+        finally:
+            alive = udp_server.poll() is None
+            out = self.finish_server(udp_server)
+        self.assertTrue(alive, f"server died:\n{out}")
+
     @classmethod
     def tearDownClass(cls):
         for path in (cls.cert, cls.key, cls.key_file):
