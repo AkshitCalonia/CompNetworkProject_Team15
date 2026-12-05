@@ -57,6 +57,16 @@ Terminal 2 (client):
 
 Client output should include `"retransmits": 0` on a clean loopback connection (may differ). The UDP server will print `"verified": true` if the received hash matches. UDP receiver file is named with an ID prefix, e.g. `received_udp/<id>_sample.txt`. Stop server with **Ctrl+C**.
 
+### Resuming an interrupted UDP transfer (extension)
+
+Add `--resume` to the UDP client. If the transfer is interrupted (client killed, network down, server restarted), run the **same command again** and it continues from the last chunk the server saved instead of starting over:
+
+```powershell
+.\.venv\Scripts\python.exe transfer.py udp-client --host 127.0.0.1 --port 8444 --file sample.txt --resume
+```
+
+How it works: with `--resume` the server keeps unfinished data as `received_udp/<fileid>_<name>.part` (`fileid` comes from the file's name, size and SHA-256). On a new START packet the server's ACK says how many bytes it already has, and the client skips those chunks. Every attempt still uses a new random transfer ID, so AES-GCM nonces are never reused. When the SHA-256 matches, the `.part` file becomes `<id>_<name>`; if it doesn't match, the partial is deleted and the next attempt starts clean. The client prints `"resumed_from": <bytes>`. Without `--resume`, behaviour is unchanged and nothing is kept after a failure. Test it with `python -m unittest test_resume -v`; `--abort-after N` stops the client after N data packets to simulate an interruption. Limits: UDP only (TCP resume is not implemented), and `.part` files are not expired automatically.
+
 ## Step 5: Check received file integrity
 
 ```powershell

@@ -22,10 +22,12 @@ MSG_DATA  = b'D'
 MSG_END   = b'E'
 MSG_ACK   = b'A'
 MSG_ERROR = b'X'
-def records(path):
+def records(path, resume=False):
     path = Path(path)
-    meta = json.dumps({'name': path.name, 'size': path.stat().st_size,
-                       'sha256': sha256(path)}).encode()
+    info = {'name': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+    if resume:
+        info['resume'] = True   # ask the server to keep/continue a partial copy of this file
+    meta = json.dumps(info).encode()
     yield MSG_START + meta
     with path.open('rb') as f:
         for block in iter(lambda: f.read(CHUNK), b''):
@@ -194,22 +196,24 @@ def udp_decrypt(aead, raw):
         # Tampered, corrupted or wrong-key packet: callers already drop ValueError.
         raise ValueError('authentication failed (modified or forged packet)')
 
-def udp_client(host, port, path, delay=0.0, speed=0.0, loss=0.0, interrupt=0.0):
+def udp_client(host, port, path, delay=0.0, speed=0.0, loss=0.0, interrupt=0.0,
+               resume=False, abort_after=0):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     aead = AESGCM(key_bytes())
     ack_aead = AESGCM(hashlib.sha256(key_bytes() + b'ACK').digest())
     path = Path(path)
-    transfer_id = os.urandom(8)
-    recs = list(records(path))       
+    transfer_id = os.urandom(8)   # fresh per attempt, so a resumed run never reuses an AES-GCM nonce
+    recs = list(records(path, resume=resume))
+    size = path.stat().st_size
     mid = len(recs) // 2
 
-    t0 = time.monotonic(); retransmits = 0; total = 0
+    t0 = time.monotonic(); retransmits = 0; total = 0; resumed_from = 0; sent_chunks = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(.4)
-        for seq, data in enumerate(recs):
-            if interrupt > 0 and seq == mid:   
-                time.sleep(interrupt)
 
+        def deliver(seq, data):
+            """Stop-and-wait: send one record until its ACK arrives; return the ACK's extra bytes."""
+            nonlocal retransmits
             packet = udp_encrypt(aead, seq, data, transfer_id)
             for attempt in range(30):
                 if loss > 0 and random.random() < (loss / 100.0):
@@ -229,18 +233,38 @@ def udp_client(host, port, path, delay=0.0, speed=0.0, loss=0.0, interrupt=0.0):
                         continue
                     nonce, body = udp_decrypt(ack_aead, ack)
                     if nonce[:8] == transfer_id and nonce[8:] == struct.pack('!I', seq):
-                      if body == MSG_ACK:
-                          break
+                      if body.startswith(MSG_ACK):
+                          return body[1:]
                       if body.startswith(MSG_ERROR):
                           raise RuntimeError('UDP server error: ' + body[1:].decode(errors='replace'))
                 except (socket.timeout, ValueError):
                     pass
                 retransmits += 1
-            else:
-                raise TimeoutError(f'UDP packet {seq} not acknowledged')
-            total += len(data) - 1 if data[:1] == MSG_DATA else 0
+            raise TimeoutError(f'UDP packet {seq} not acknowledged')
+
+        # START's ACK carries how many bytes of this file the server already holds (0 if none).
+        extra = deliver(0, recs[0])
+        if len(extra) == 8:
+            resumed_from = struct.unpack('!Q', extra)[0]
+        if resumed_from > size or (resumed_from % CHUNK and resumed_from != size):
+            raise RuntimeError(f'server offered an invalid resume offset: {resumed_from}')
+        skip = -(-resumed_from // CHUNK)   # whole chunks the server already has
+
+        for seq in range(1 + skip, len(recs)):
+            data = recs[seq]
+            if interrupt > 0 and seq == mid:
+                time.sleep(interrupt)
+            deliver(seq, data)
+            if data[:1] == MSG_DATA:
+                total += len(data) - 1
+                sent_chunks += 1
+                if abort_after and sent_chunks >= abort_after:
+                    # Test hook: stop mid-transfer, like a dropped connection or killed client.
+                    print(json.dumps({'protocol': 'UDP', 'aborted': True, 'resumed_from': resumed_from,
+                                      'bytes': total, 'retransmits': retransmits}))
+                    raise SystemExit(3)
     print(json.dumps({'protocol': 'UDP', 'seconds': round(time.monotonic() - t0, 3),
-                      'bytes': total, 'retransmits': retransmits,
+                      'bytes': total, 'retransmits': retransmits, 'resumed_from': resumed_from,
                       'note': 'Final ACK means server verified file hash'}))
 
 def udp_server(host, port, out):
@@ -258,8 +282,11 @@ def udp_server(host, port, out):
             if now - state['last'] > UDP_SESSION_TIMEOUT:
                 if not state['done']:
                     state['file'].close()
-                    state['path'].unlink(missing_ok=True)
-                    print("Incomplete UDP transfer removed")
+                    if state['key']:
+                        print("Incomplete UDP transfer paused (partial file kept for resume)")
+                    else:
+                        state['path'].unlink(missing_ok=True)
+                        print("Incomplete UDP transfer removed")
                 del sessions[sid]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind((host, port)); s.settimeout(2)
@@ -291,19 +318,46 @@ def udp_server(host, port, out):
                     if len(sessions) >= MAX_UDP_SESSIONS:
                       send_udp_error(seq, tid, addr, 'server busy: too many active transfers')
                       continue
-                    dest = Path(out) / (tid.hex() + '_' + name)
-                    state = {'file': open(dest, 'wb'), 'path': dest, 'meta': meta,
-                             'received': 0, 'next': 1, 'last': time.monotonic(), 'done': False}
+                    final = Path(out) / (tid.hex() + '_' + name)
+                    key, offset = None, 0
+                    if meta.get('resume'):
+                        # Same name+size+hash => same partial file, whichever attempt wrote it.
+                        key = hashlib.sha256(f"{name}|{size}|{meta['sha256']}".encode()).hexdigest()[:16]
+                        dest = Path(out) / f"{key}_{name}.part"
+                        # A new START for this file replaces any stale session still holding the partial.
+                        for old_sid, old in list(sessions.items()):
+                            if old['key'] == key and not old['done']:
+                                old['file'].close(); del sessions[old_sid]
+                        offset = dest.stat().st_size if dest.exists() else 0
+                        if offset > size:
+                            dest.unlink(); offset = 0
+                        elif offset < size:
+                            offset -= offset % CHUNK   # drop any torn trailing chunk
+                        f = open(dest, 'r+b' if dest.exists() else 'wb')
+                        f.seek(offset); f.truncate()
+                    else:
+                        dest = final
+                        f = open(dest, 'wb')
+                    state = {'file': f, 'path': dest, 'final': final, 'key': key, 'meta': meta,
+                             'received': offset, 'next': 1 + -(-offset // CHUNK), 'got_data': False,
+                             'last': time.monotonic(), 'done': False}
                     sessions[sid] = state
+                    if offset:
+                        print(json.dumps({'protocol': 'UDP', 'resuming': name, 'from_byte': offset}))
                 elif seq == state['next'] and not state['done']:
                   if data.startswith(MSG_DATA):
                       if state['received'] + len(data[1:]) > int(state['meta']['size']):
                           send_udp_error(seq, tid, addr, 'file size exceeded')
                           state['file'].close(); state['path'].unlink(missing_ok=True); del sessions[sid]; continue
                       state['file'].write(data[1:]); state['received'] += len(data[1:]); state['next'] += 1
+                      state['file'].flush()   # on disk before we ACK, so a crash can't lose "received" data
+                      state['got_data'] = True
                   elif data == MSG_END:
                       state['file'].close()
                       ok = state['received'] == int(state['meta']['size']) and sha256(state['path']) == state['meta']['sha256']
+                      if ok and state['key']:
+                          os.replace(state['path'], state['final'])   # partial -> finished file
+                          state['path'] = state['final']
                       print(json.dumps({'protocol': 'UDP', 'file': str(state['path']), 'verified': ok}))
                       if not ok:
                           send_udp_error(seq, tid, addr, 'Hash(sha256) mismatch')
@@ -312,6 +366,8 @@ def udp_server(host, port, out):
                   else:
                       send_udp_error(seq, tid, addr, 'unknown message type')
                       continue
+                elif seq == 0 and data.startswith(MSG_START) and not state['got_data']:
+                    pass   # duplicate START (our ACK was lost): fall through and re-send the offset
                 elif not (seq == state['next'] - 1):
                     # A packet older than the immediate duplicate is a replay and is rejected.
                     print('Replayed Packet Detected! (replay/out-of-order UDP packet rejected)')
@@ -320,9 +376,11 @@ def udp_server(host, port, out):
                 # ACK encrypted with the same session+sequence nonce; ACKs use a different
                 # direction but share a nonce with data, so separate key derivation is needed.
                 # This starter avoids that nonce reuse by using a per-direction key below.
-                ack = udp_encrypt(ack_aead, seq, MSG_ACK, tid)
+                # The ACK for START also tells the client how many bytes we already hold.
+                body = MSG_ACK + struct.pack('!Q', state['received']) if seq == 0 else MSG_ACK
+                ack = udp_encrypt(ack_aead, seq, body, tid)
                 s.sendto(ack, addr)
-            except (ValueError, KeyError, TypeError, UnicodeError) as e:
+            except (ValueError, KeyError, TypeError, UnicodeError, OSError) as e:
                 print('UDP packet rejected:', e)
 
 def main():
@@ -335,11 +393,16 @@ def main():
     ap.add_argument('--speed', type=float, default=0.0)
     ap.add_argument('--loss', type=float, default=0.0)
     ap.add_argument('--interrupt', type=float, default=0.0)
+    ap.add_argument('--resume', action='store_true',
+                    help='udp-client: keep/continue a partial copy on the server; rerun the same command after a failure')
+    ap.add_argument('--abort-after', type=int, default=0,
+                    help='udp-client test hook: exit after N data packets, simulating an interrupted transfer')
     a = ap.parse_args()
     if a.mode.endswith('client') and not a.file:
         ap.error('client modes require --file')
     if a.mode == 'tcp-server': tcp_server(a.host, a.port, a.out, a.cert, a.keyfile)
     elif a.mode == 'tcp-client': tcp_client(a.host, a.port, a.file, a.cert, delay=a.delay, speed=a.speed, interrupt=a.interrupt)
     elif a.mode == 'udp-server': udp_server(a.host, a.port, a.out)
-    else: udp_client(a.host, a.port, a.file, delay=a.delay, speed=a.speed, loss=a.loss, interrupt=a.interrupt)
+    else: udp_client(a.host, a.port, a.file, delay=a.delay, speed=a.speed, loss=a.loss, interrupt=a.interrupt,
+                     resume=a.resume, abort_after=a.abort_after)
 if __name__ == '__main__': main()
