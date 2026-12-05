@@ -11,29 +11,29 @@ import shutil
 SETUP_LOCAL_SCRIPT = Path(__file__).with_name("setup_local.py")
 
 
-def calc_extra_traffic(protocol, file_path, retransmits=0):
-    file_bytes = file_path.stat().st_size
-    num_data_chunks = math.ceil(file_bytes / 900) if file_bytes > 0 else 0
-    total_records = num_data_chunks + 2  # START + DATA chunks + END
+def get_extra_bytes(protocol, file_path, retransmits=0):
+    file_size = file_path.stat().st_size
+    chunks = math.ceil(file_size / 900) if file_size > 0 else 0
+    total_msgs = chunks + 2
 
-    start_json_len = len(json.dumps({
-        'name': file_path.name,
-        'size': file_bytes,
-        'sha256': '0' * 64
-    }).encode())
+    start_len = len(json.dumps({
+        "name": file_path.name,
+        "size": file_size,
+        "sha256": "0" * 64,}).encode())
 
     if protocol == "TCP":
-        return (total_records * 9) + start_json_len + (total_records * 9)
+        return (total_msgs * 9) + start_len + (total_msgs * 9)
     else:
-        header_and_acks = (total_records * 29) + start_json_len + (total_records * 29)
-        avg_pkt_bytes = (file_bytes + header_and_acks) / total_records
-        return round(header_and_acks + (retransmits * avg_pkt_bytes))
+        overhead = (total_msgs * 29) + start_len + (total_msgs * 29)
+        avg_pkt = (file_size + overhead) / total_msgs
+        return round(overhead + (retransmits * avg_pkt))
 
 
 class TestSecureFileTransfer(unittest.TestCase):
     results = []
     three_interrupt = []
     two_tcp = []
+
     @classmethod
     def setUpClass(cls):
         cls.base = SETUP_LOCAL_SCRIPT.resolve().parent
@@ -58,74 +58,75 @@ class TestSecureFileTransfer(unittest.TestCase):
         self.assertTrue(self.key.exists())
         self.assertEqual(len(self.hex_key), 64)
 
-    def run_transfer_once(self, client_subcommand, expected_protocol,condition="default",speed=0,delay=0,loss=0,interrupt=0):
-        
-        client = [
+    def run_transfer_once(self, mode, protocol, condition="default", speed=0, delay=0, loss=0, interrupt=0):
+        cmd = [
             sys.executable,
             str(self.program_path),
-            client_subcommand,
+            mode,
             "--file",
-            str(self.sample_file),
-        ]
+            str(self.sample_file),]
         if speed > 0:
-            client.extend(["--speed", str(speed)])
+            cmd.extend(["--speed", str(speed)])
         if delay > 0:
-            client.extend(["--delay", str(delay)])
+            cmd.extend(["--delay", str(delay)])
         if loss > 0:
-             client.extend(["--loss", str(loss)])
+            cmd.extend(["--loss", str(loss)])
         if interrupt > 0:
-            client.extend(["--interrupt", str(interrupt)])
-        result = subprocess.run(
-            client,
+            cmd.extend(["--interrupt", str(interrupt)])
+
+        out = subprocess.run(
+            cmd,
             cwd=self.base,
             env=os.environ.copy(),
             capture_output=True,
             text=True,
             check=True,)
 
-        log_data = json.loads(result.stdout.strip().splitlines()[-1])
-        run_time = log_data["seconds"]
-        file_bytes = self.sample_file.stat().st_size
-        data_rate_mbps = round((file_bytes * 8) / (max(run_time, 0.001) * 1_000_000), 3)
-        extra_traffic = calc_extra_traffic(log_data["protocol"], self.sample_file, log_data.get("retransmits", 0),)
+        log = json.loads(out.stdout.strip().splitlines()[-1])
+        run_time = log["seconds"]
+        file_size = self.sample_file.stat().st_size
+        rate_mbps = round((file_size * 8) / (max(run_time, 0.001) * 1_000_000), 3)
+        extra = get_extra_bytes(log["protocol"], self.sample_file, log.get("retransmits", 0))
 
-        baseline_attr = f"{expected_protocol.lower()}_baseline"
-        if condition == "default" and not hasattr(self.__class__, baseline_attr):
-            setattr(self.__class__, baseline_attr, run_time)
-        baseline = getattr(self.__class__, baseline_attr, run_time)
-        recovery_time = round(max(run_time - baseline, 0.0), 3)
+        base_key = f"{protocol.lower()}_base"
+        if condition == "default" and not hasattr(self.__class__, base_key):
+            setattr(self.__class__, base_key, run_time)
+        base_time = getattr(self.__class__, base_key, run_time)
+        rec_time = round(max(run_time - base_time, 0.0), 3)
 
-        self.assertEqual(log_data["protocol"], expected_protocol)
-        if "verified" in log_data:
-            self.assertTrue(log_data["verified"])
-        self.assertIn("seconds", log_data)
+        self.assertEqual(log["protocol"], protocol)
+        if "verified" in log:
+            self.assertTrue(log["verified"])
+        self.assertIn("seconds", log)
 
-        matches = sorted(
+        files = sorted(
             (self.base / "received").glob(f"*_{self.sample_file.name}"),
             key=lambda p: p.stat().st_mtime,)
-        self.assertTrue(matches, "No received file found")
-        self.assertEqual(matches[-1].read_bytes(), self.sample_file.read_bytes())
+        self.assertTrue(files, "No received file found")
+        self.assertEqual(files[-1].read_bytes(), self.sample_file.read_bytes())
+
         if interrupt > 0:
             self.three_interrupt.append({
-            "protocol": log_data["protocol"],
-            "seconds": run_time,
-            "data_rate_mbps": data_rate_mbps,
-            "extra_traffic": extra_traffic,
-            "recovery_time": recovery_time,})
-        else: 
+                "protocol": log["protocol"],
+                "seconds": run_time,
+                "data_rate_mbps": rate_mbps,
+                "extra_traffic": extra,
+                "recovery_time": rec_time,})
+        else:
             self.results.append({
-            "network condition": condition,
-            "protocol": log_data["protocol"],
-            "seconds": run_time,
-            "data_rate_mbps": data_rate_mbps,
-            "extra_traffic": extra_traffic,
-            "recovery_time": recovery_time,})
+                "network condition": condition,
+                "protocol": log["protocol"],
+                "seconds": run_time,
+                "data_rate_mbps": rate_mbps,
+                "extra_traffic": extra,
+                "recovery_time": rec_time,})
 
     def test_02_tcp_transfer(self):
-        net_conditions = [ ("default", 0, 0),
-        ("Fast stable link", 100, 2),
-        ("WiFi like link", 30, 15),
-        ("Cellular like link", 10, 60)]
+        net_conditions = [
+            ("default", 0, 0),
+            ("Fast stable link", 100, 2),
+            ("WiFi like link", 30, 15),
+            ("Cellular like link", 10, 60),]
 
         tcp_server = subprocess.Popen(
             [sys.executable, str(self.program_path), "tcp-server"],
@@ -144,11 +145,11 @@ class TestSecureFileTransfer(unittest.TestCase):
             self.stop_server(tcp_server)
 
     def test_03_udp_transfer(self):
-        net_conditions = [("default", 0, 0, 0),
-        ("Fast stable link", 100, 2, 0.1),
-        ("WiFi like link", 30, 15, 1.0),
-        ("Cellular like link", 10, 60, 1.5),
-        ]
+        net_conditions = [
+            ("default", 0, 0, 0),
+            ("Fast stable link", 100, 2, 0.1),
+            ("WiFi like link", 30, 15, 1.0),
+            ("Cellular like link", 10, 60, 1.5),]
 
         udp_server = subprocess.Popen(
             [sys.executable, str(self.program_path), "udp-server"],
@@ -165,13 +166,13 @@ class TestSecureFileTransfer(unittest.TestCase):
                     delay=delay,
                     loss=loss,)
             self.run_transfer_once(
-             "udp-client",
-             "UDP",
-             condition="3s Interruption",
-             speed=0,
-             delay=0,
-             loss=0,
-             interrupt=3,)
+                "udp-client",
+                "UDP",
+                condition="3s Interruption",
+                speed=0,
+                delay=0,
+                loss=0,
+                interrupt=3,)
         finally:
             self.stop_server(udp_server)
             print(f"\n{'Network Condition':<20} | {'Protocol':<8} | {'Time (s)':<8} | {'Rate (Mbps)':<11} | {'Extra Traffic':<14} | {'Recovery (s)':<12}")
@@ -183,12 +184,12 @@ class TestSecureFileTransfer(unittest.TestCase):
                     f"{row['data_rate_mbps']:<11.3f} | "
                     f"{row['extra_traffic']:<14} | "
                     f"{row['recovery_time']:<12.3f}")
-            print("\n\n\n\n\n3s Interruption:", self.three_interrupt,"\n\n\n")
+            print("\n\n\n\n\n3s Interruption:", self.three_interrupt, "\n\n\n")
 
     def test_04_tcp_fairness(self):
         speed = 30
         delay = 15
-        file_bytes = self.sample_file.stat().st_size
+        file_size = self.sample_file.stat().st_size
 
         tcp_server = subprocess.Popen(
             [sys.executable, str(self.program_path), "tcp-server"],
@@ -196,7 +197,7 @@ class TestSecureFileTransfer(unittest.TestCase):
             env=os.environ.copy(),)
         time.sleep(0.3)
 
-        cmd =[
+        cmd = [
             sys.executable,
             str(self.program_path),
             "tcp-client",
@@ -223,43 +224,43 @@ class TestSecureFileTransfer(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,)
 
-            out_1, err_1 = tcp_client1.communicate(timeout=30)
-            out_2, err_2 = tcp_client2.communicate(timeout=30)
+            out1, err1 = tcp_client1.communicate(timeout=30)
+            out2, err2 = tcp_client2.communicate(timeout=30)
 
-            self.assertEqual(tcp_client1.returncode, 0, f"Client 1 failed: {err_1}")
-            self.assertEqual(tcp_client2.returncode, 0, f"Client 2 failed: {err_2}")
+            self.assertEqual(tcp_client1.returncode, 0, f"Client 1 failed: {err1}")
+            self.assertEqual(tcp_client2.returncode, 0, f"Client 2 failed: {err2}")
 
-            log_1 = json.loads(out_1.strip().splitlines()[-1])
-            log_2 = json.loads(out_2.strip().splitlines()[-1])
+            log1 = json.loads(out1.strip().splitlines()[-1])
+            log2 = json.loads(out2.strip().splitlines()[-1])
 
-            self.assertTrue(log_1["verified"])
-            self.assertTrue(log_2["verified"])
-            rate_1 = round((file_bytes * 8) / (max(log_1["seconds"], 0.001) * 1_000_000), 3)
-            rate_2 = round((file_bytes * 8) / (max(log_2["seconds"], 0.001) * 1_000_000), 3)
-           
-            jains_index = round(((rate_1 + rate_2) ** 2) / (2 * (rate_1 ** 2 + rate_2 ** 2)), 4)
-            for idx, (log, rate) in enumerate([(log_1, rate_1), (log_2, rate_2)], start=1):
+            self.assertTrue(log1["verified"])
+            self.assertTrue(log2["verified"])
+            rate1 = round((file_size * 8) / (max(log1["seconds"], 0.001) * 1_000_000), 3)
+            rate2 = round((file_size * 8) / (max(log2["seconds"], 0.001) * 1_000_000), 3)
+
+            fair_score = round(((rate1 + rate2) ** 2) / (2 * (rate1 ** 2 + rate2 ** 2)), 4)
+            for i, (log, rate) in enumerate([(log1, rate1), (log2, rate2)], start=1):
                 self.two_tcp.append({
-                    "stream": f"TCP-{idx}",
+                    "stream": f"TCP-{i}",
                     "seconds": log["seconds"],
                     "data_rate_mbps": rate,
-                    "extra_traffic": calc_extra_traffic("TCP", self.sample_file),
-                    "fairness": jains_index,})
-            matches = sorted((self.base / "received").glob(f"*_{self.sample_file.name}"), key=lambda p: p.stat().st_mtime,)
-            self.assertGreaterEqual(len(matches), 2)
-            self.assertEqual(matches[-1].read_bytes(), self.sample_file.read_bytes())
-            self.assertEqual(matches[-2].read_bytes(), self.sample_file.read_bytes())
+                    "extra_traffic": get_extra_bytes("TCP", self.sample_file),
+                    "fairness": fair_score,})
+
+            files = sorted((self.base / "received").glob(f"*_{self.sample_file.name}"), key=lambda p: p.stat().st_mtime)
+            self.assertGreaterEqual(len(files), 2)
+            self.assertEqual(files[-1].read_bytes(), self.sample_file.read_bytes())
+            self.assertEqual(files[-2].read_bytes(), self.sample_file.read_bytes())
         finally:
             self.stop_server(tcp_server)
             print("\n\nSimultaneously Two Transfer TCP Fairness:", self.two_tcp)
 
-
-
-    
     @classmethod
     def tearDownClass(cls):
         for path in (cls.cert, cls.key, cls.key_file):
             path.unlink(missing_ok=True)
         shutil.rmtree(cls.base / "received", ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
