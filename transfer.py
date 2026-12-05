@@ -1,6 +1,7 @@
 """Educational CLI starter: TLS/TCP and authenticated stop-and-wait UDP file transfer.
 Local/isolated networks only. Team should review, extend, and test before submission.
 """
+import random
 import argparse
 import hashlib
 import json
@@ -10,7 +11,6 @@ import ssl
 import struct
 import time
 from pathlib import Path
-
 CHUNK = 900
 HEADER = struct.Struct('!I')
 # Protocol Messages for both TCP/TLS/UDP
@@ -63,48 +63,65 @@ def tcp_server(host, port, out, cert, private_key):
     Path(out).mkdir(parents=True, exist_ok=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, private_key)
+    def unpack_tcp(frame):
+        if len(frame) < HEADER.size:
+            raise ValueError('short TCP frame')
+        return HEADER.unpack(frame[:HEADER.size])[0], frame[HEADER.size:]
+    
     def worker(conn):
         dest = None
+        expected_seq = 0
         try:
             with tls.wrap_socket(conn, server_side=True) as s:
-                start = recv_frame(s)
-                if not start.startswith(MSG_START):
-                  send_frame(s, MSG_ERROR + b'expected START message')
-                  raise ValueError('expected START message')
+                seq, start = unpack_tcp(recv_frame(s))
+                if seq != expected_seq or not start.startswith(MSG_START):
+                    send_frame(s, HEADER.pack(seq) + MSG_ERROR + b'expected START message at seq 0')
+                    raise ValueError('expected START message at seq 0')
                 meta = json.loads(start[1:])
                 name = os.path.basename(meta['name'])
                 size = int(meta['size'])
                 if not name or size < 0 or size > 200_000_000:
-                    send_frame(s, MSG_ERROR + b'invalid file metadata')
+                    send_frame(s, HEADER.pack(seq) + MSG_ERROR + b'invalid file metadata')
                     raise ValueError('invalid file metadata')
+
                 dest = Path(out) / f"{os.urandom(8).hex()}_{name}"
+                send_frame(s, HEADER.pack(seq) + MSG_ACK)
+                expected_seq += 1
                 with open(dest, 'wb') as f:
                     remaining = size
                     while remaining:
-                        frame = recv_frame(s)
+                        seq, frame = unpack_tcp(recv_frame(s))
+                        if seq != expected_seq:
+                            send_frame(s, HEADER.pack(seq) + MSG_ERROR + b'out-of-order or replayed TCP frame')
+                            raise ValueError('out-of-order or replayed TCP frame')
                         if not frame.startswith(MSG_DATA):
-                          send_frame(s, MSG_ERROR + b'expected DATA frame')
-                          raise ValueError('expected DATA frame')
+                            send_frame(s, HEADER.pack(seq) + MSG_ERROR + b'expected DATA frame')
+                            raise ValueError('expected DATA frame')
                         block = frame[1:]
                         if not block or len(block) > remaining:
-                          send_frame(s, MSG_ERROR + b'invalid data frame')
-                          raise ValueError('invalid data frame')
+                            send_frame(s, HEADER.pack(seq) + MSG_ERROR + b'invalid data frame')
+                            raise ValueError('invalid data frame')
                         f.write(block)
                         remaining -= len(block)
-                if recv_frame(s) != MSG_END:
-                  send_frame(s, MSG_ERROR + b'expected END message')
-                  raise ValueError('expected END message')
+                        send_frame(s, HEADER.pack(seq) + MSG_ACK)
+                        expected_seq += 1
+                    
+                seq, end_frame = unpack_tcp(recv_frame(s))
+                if seq != expected_seq or end_frame != MSG_END:
+                    send_frame(s, HEADER.pack(seq) + MSG_ERROR + b'expected END message')
+                    raise ValueError('expected END message')
+                
                 matched = sha256(dest) == meta['sha256']
                 if not matched:
-                  dest.unlink(missing_ok=True)
-                  send_frame(s, MSG_ERROR + b'sha256 mismatch')
+                    dest.unlink(missing_ok=True)
+                    send_frame(s, HEADER.pack(seq) + MSG_ERROR + b'sha256 mismatch')
                 else:
-                  send_frame(s, MSG_ACK)
+                    send_frame(s, HEADER.pack(seq) + MSG_ACK)
                 print(json.dumps({'protocol': 'TCP', 'file': name, 'verified': matched}))
         except Exception as e:
-          if dest and dest.exists():
-              dest.unlink(missing_ok=True)
-          print('TCP transfer rejected:', e)
+            if dest and dest.exists():
+                dest.unlink(missing_ok=True)
+            print('TCP transfer rejected:', e)
         finally:
             conn.close()
     with socket.socket() as s:
@@ -115,21 +132,39 @@ def tcp_server(host, port, out, cert, private_key):
             conn, _ = s.accept()
             Thread(target=worker, args=(conn,), daemon=True).start()
 
-def tcp_client(host, port, path, cert):
+
+
+def tcp_client(host, port, path, cert, delay=0.0, speed=0.0,interrupt=0.0):
     path = Path(path)
     ctx = ssl.create_default_context(cafile=cert)
     t0 = time.monotonic()
+    total = 0
     with socket.create_connection((host, port), timeout=20) as raw:
         with ctx.wrap_socket(raw, server_hostname='localhost') as s:
-            for rec in records(path):
-              send_frame(s, rec)
-            reply = recv_frame(s)
-            if reply.startswith(MSG_ERROR):
-              raise RuntimeError('TCP Server Error: ' + reply[1:].decode(errors='replace'))
-            if reply != MSG_ACK:
-              raise RuntimeError('Client Did Not receive ACK')
-    print(json.dumps({'protocol': 'TCP', 'verified': True,
-                    'seconds': round(time.monotonic() - t0, 3)}))
+            for seq, rec in enumerate(records(path)):
+                frame = HEADER.pack(seq) + rec
+
+                # 1. Simulate link propagation delay (ms -> seconds)
+                if delay > 0:
+                    time.sleep(delay / 1000.0)
+
+                # 2. Simulate bandwidth serialization time (Mbps)
+                if speed > 0:
+                    tx_seconds = (len(frame) * 8) / (speed * 1_000_000)
+                    time.sleep(tx_seconds)
+
+                send_frame(s, frame)
+                raw_reply = recv_frame(s)
+                if len(raw_reply) < HEADER.size:
+                    raise RuntimeError('short TCP reply')
+                ack_seq = HEADER.unpack(raw_reply[:HEADER.size])[0]
+                reply = raw_reply[HEADER.size:]
+                if reply.startswith(MSG_ERROR):
+                    raise RuntimeError('TCP Server Error: ' + reply[1:].decode(errors='replace'))
+                if ack_seq != seq or reply != MSG_ACK:
+                    raise RuntimeError(f'TCP packet {seq} not acknowledged properly')
+                total += len(rec) - 1 if rec[:1] == MSG_DATA else 0
+    print(json.dumps({'protocol': 'TCP', 'verified': True, 'seconds': round(time.monotonic() - t0, 3)}))
 
 def key_bytes():
     raw = os.environ.get('TRANSFER_KEY', '')
@@ -152,19 +187,34 @@ def udp_decrypt(aead, raw):
     nonce = raw[:12]
     return nonce, aead.decrypt(nonce, raw[12:], b'file-transfer-v1')
 
-def udp_client(host, port, path):
+def udp_client(host, port, path, delay=0.0, speed=0.0, loss=0.0, interrupt=0.0):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     aead = AESGCM(key_bytes())
     ack_aead = AESGCM(hashlib.sha256(key_bytes() + b'ACK').digest())
     path = Path(path)
     transfer_id = os.urandom(8)
-    
+    recs = list(records(path))       
+    mid = len(recs) // 2
+
     t0 = time.monotonic(); retransmits = 0; total = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(.4)
-        for seq, data in enumerate(records(path)):
+        for seq, data in enumerate(recs):
+            if interrupt > 0 and seq == mid:   
+                time.sleep(interrupt)
+
             packet = udp_encrypt(aead, seq, data, transfer_id)
             for attempt in range(30):
+                if loss > 0 and random.random() < (loss / 100.0):
+                    time.sleep(0.4)
+                    retransmits += 1
+                    continue
+                if delay > 0:
+                    time.sleep(delay / 1000.0)
+                if speed > 0:
+                    tx_seconds = (len(packet) * 8) / (speed * 1_000_000)
+                    time.sleep(tx_seconds)
+
                 s.sendto(packet, (host, port))
                 try:
                     ack, sender = s.recvfrom(4096)
@@ -267,12 +317,15 @@ def main():
     ap.add_argument('--host', default='127.0.0.1'); ap.add_argument('--port', type=int, default=8443)
     ap.add_argument('--out', default='received'); ap.add_argument('--file')
     ap.add_argument('--cert', default='cert.pem'); ap.add_argument('--keyfile', default='key.pem')
+    ap.add_argument('--delay', type=float, default=0.0)
+    ap.add_argument('--speed', type=float, default=0.0)
+    ap.add_argument('--loss', type=float, default=0.0)
+    ap.add_argument('--interrupt', type=float, default=0.0)
     a = ap.parse_args()
     if a.mode.endswith('client') and not a.file:
         ap.error('client modes require --file')
     if a.mode == 'tcp-server': tcp_server(a.host, a.port, a.out, a.cert, a.keyfile)
-    elif a.mode == 'tcp-client': tcp_client(a.host, a.port, a.file, a.cert)
+    elif a.mode == 'tcp-client': tcp_client(a.host, a.port, a.file, a.cert, delay=a.delay, speed=a.speed, interrupt=a.interrupt)
     elif a.mode == 'udp-server': udp_server(a.host, a.port, a.out)
-    else: udp_client(a.host, a.port, a.file)
-
+    else: udp_client(a.host, a.port, a.file, delay=a.delay, speed=a.speed, loss=a.loss, interrupt=a.interrupt)
 if __name__ == '__main__': main()
