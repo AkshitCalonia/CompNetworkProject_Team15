@@ -75,6 +75,21 @@ How it works: with `--resume` the server keeps unfinished data as `received_udp/
 
 All hashes should be identical for a successful run. Make screenshots of commands and outcomes for project evidence, without secrets in the terminal.
 
+## Benchmark: repeated TCP vs UDP comparison
+
+`benchmark.py` runs the main comparison and produces the data and graphs for the report. It starts its own TCP and UDP servers on `127.0.0.1` (ports 8481 and 8482) with temporary credentials, runs a no-limit baseline plus the three course conditions (fast 100 Mbit/s / 2 ms / 0.1 %, WiFi-like 30 Mbit/s / 15 ms / 1 %, cellular-like 10 Mbit/s / 60 ms / 1.5 %) for both protocols, and repeats everything 5 times, interleaved. It also checks the SHA-256 of every received file.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-bench.txt
+.\.venv\Scripts\python.exe benchmark.py                   # full run, about 3.5 minutes, writes .\results\
+.\.venv\Scripts\python.exe benchmark.py --reps 2 --conditions fast   # quick check
+.\.venv\Scripts\python.exe benchmark.py --graphs-only     # redraw graphs from results\summary.csv
+```
+
+Outputs in `results/`: `raw_runs.csv` (one row per run), `summary.csv` (mean, standard deviation, min, max, failures, extra time versus the no-limit baseline), `benchmark.jsonl` (structured log), `time.png` and `goodput.png`. The command exits non-zero if any run failed or any received file did not match.
+
+Known limits, state them in the report: conditions are produced by `sleep()` calls inside `transfer.py`, not by a network emulator; the UDP client simulates loss but the TCP client has no loss model (the summary has a `loss_modelled` column); the TCP client waits for an application-level ACK after every frame, so it does not use TCP streaming; `overhead_est_bytes` is an estimate from protocol framing, not a packet capture (IP/TCP/UDP/TLS headers excluded).
+
 ## Step 6: Upload to GitHub
 
 From the root of your **cloned** repository, copy `transfer.py`, `setup_local.py`, `requirements.txt`, `sample.txt`, `.gitignore`, `AI_USE.md` and this README into it; then:
