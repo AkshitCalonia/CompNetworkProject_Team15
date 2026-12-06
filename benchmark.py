@@ -16,10 +16,12 @@ import hashlib
 import json
 import math
 import os
+import socket
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,7 +35,8 @@ CONDITIONS = {
     'wifi': (30, 15, 1.0),
     'cellular': (10, 60, 1.5),
 }
-TCP_PORT, UDP_PORT = 8481, 8482
+TCP_PORT, UDP_PORT, RELAY_PORT = 8481, 8482, 8483
+IP_UDP_HEADER, IP_TCP_HEADER = 28, 40   # IPv4 + UDP, IPv4 + TCP (no options)
 COLORS = {'TCP': '#0072B2', 'UDP': '#E69F00'}   # colour-blind-safe pair
 
 
@@ -43,6 +46,69 @@ def sha256(path):
         for block in iter(lambda: f.read(65536), b''):
             h.update(block)
     return h.hexdigest()
+
+
+class CountingRelay:
+    """Transparent TCP relay on 127.0.0.1 that counts the bytes passing through in each direction.
+
+    The TCP client connects to the relay instead of the server, so the TLS stream (handshake, record headers, framing
+    and ACK frames) is measured without touching transfer.py. It is used for a separate measurement pass, never for the
+    timed runs, so it cannot slow the TCP timings.
+    """
+
+    def __init__(self, listen_port, target_port):
+        self.target_port = target_port
+        self.lock = threading.Lock()
+        self.pipes = []
+        self.reset()
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(('127.0.0.1', listen_port))
+        self.sock.listen(5)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def reset(self):
+        with self.lock:
+            self.bytes = {'c2s': 0, 's2c': 0}
+            self.chunks = 0   # non-empty reads, a proxy for how many data segments crossed the link
+            self.pipes = []
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+                server = socket.create_connection(('127.0.0.1', self.target_port))
+            except OSError:
+                return
+            for src, dst, key in ((client, server, 'c2s'), (server, client, 's2c')):
+                t = threading.Thread(target=self._pipe, args=(src, dst, key), daemon=True)
+                self.pipes.append(t)
+                t.start()
+
+    def _pipe(self, src, dst, key):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                with self.lock:
+                    self.bytes[key] += len(data)
+                    self.chunks += 1
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def wait_idle(self, timeout=5):
+        for t in list(self.pipes):
+            t.join(timeout)
+
+    def close(self):
+        self.sock.close()
 
 
 def overhead_estimate(protocol, size, name, retransmits):
@@ -62,11 +128,11 @@ def overhead_estimate(protocol, size, name, retransmits):
     return round(base + retransmits * avg_packet)
 
 
-def run_client(protocol, condition, sample, env, tmp, cert, timeout):
+def run_client(protocol, condition, sample, env, tmp, cert, timeout, tcp_port=TCP_PORT):
     speed, delay, loss = CONDITIONS[condition]
     mode = 'tcp-client' if protocol == 'TCP' else 'udp-client'
     cmd = [sys.executable, str(HERE / 'transfer.py'), mode, '--file', str(sample),
-           '--port', str(TCP_PORT if protocol == 'TCP' else UDP_PORT)]
+           '--port', str(tcp_port if protocol == 'TCP' else UDP_PORT)]
     if protocol == 'TCP':
         cmd += ['--cert', str(cert)]
     if speed:
@@ -115,6 +181,8 @@ def summarize(rows, conditions):
                 'retransmits_mean': round(statistics.mean(r['retransmits'] for r in good), 1) if good and proto == 'UDP' else '',
                 'overhead_bytes_mean': round(statistics.mean(r['overhead_bytes'] for r in good)) if good else '',
                 'overhead_source': good[0]['overhead_source'] if good else '',
+                'ip_header_bytes_mean': round(statistics.mean(r['ip_header_bytes'] for r in good)) if good and all(r['ip_header_bytes'] != '' for r in good) else '',
+                'ip_header_source': good[0]['ip_header_source'] if good else '',
                 'loss_modelled': 'yes' if proto == 'UDP' and CONDITIONS[cond][2] else 'no',
             })
     base = {s['protocol']: s['time_mean_s'] for s in out if s['condition'] == 'baseline'}
@@ -208,6 +276,23 @@ def main():
                              cwd=HERE, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
         time.sleep(1.0)
         rows, log = [], open(out_dir / 'benchmark.jsonl', 'w', encoding='utf-8')
+        # Measurement pass: one TCP transfer per condition through the counting relay. TCP framing is deterministic, so
+        # one pass is enough; the timed repetitions below go direct to the server and are not slowed by the relay.
+        tcp_measured = {}
+        relay = CountingRelay(RELAY_PORT, TCP_PORT)
+        try:
+            for cond in conditions:
+                relay.reset()
+                res = run_client('TCP', cond, sample, env, tmp, cert, a.timeout, tcp_port=RELAY_PORT)
+                relay.wait_idle()
+                if res['ok']:
+                    total = relay.bytes['c2s'] + relay.bytes['s2c']
+                    tcp_measured[cond] = {'overhead_bytes': total - size, 'ip_header_bytes': IP_TCP_HEADER * relay.chunks}
+                    print(f"relay    {cond:<8} TCP  {total} bytes through the relay ({total - size} beyond the file)")
+                else:
+                    print(f"relay    {cond:<8} TCP  measurement FAILED ({res['error']}); falling back to the estimate")
+        finally:
+            relay.close()
         try:
             # Interleave protocols and conditions inside each repetition so slow drift hits both equally.
             for rep in range(1, a.reps + 1):
@@ -217,7 +302,8 @@ def main():
                         before = {p: 0 for p in folder.iterdir()} if folder.exists() else {}
                         res = run_client(proto, cond, sample, env, tmp, cert, a.timeout)
                         row = {'rep': rep, 'condition': cond, 'protocol': proto, 'ok': res['ok'], 'seconds': '',
-                               'goodput_mbps': '', 'retransmits': '', 'overhead_bytes': '', 'overhead_source': '', 'hash_ok': False,
+                               'goodput_mbps': '', 'retransmits': '', 'overhead_bytes': '', 'overhead_source': '', 'ip_header_bytes': '', 'ip_header_source': '',
+                               'hash_ok': False,
                                'error': res.get('error', '')}
                         if res['ok']:
                             secs = res['log']['seconds']
@@ -229,12 +315,24 @@ def main():
                                 'hash_ok': bool(got and sha256(got) == want)})
                             if proto == 'UDP' and 'overhead_bytes' in res['log']:
                                 # Counted by the client: every datagram it sent (including simulated drops) and every ACK
-                                # it received, with 28 bytes of IPv4+UDP header each, minus the file payload.
-                                row['overhead_bytes'] = res['log']['overhead_bytes']
-                                row['overhead_source'] = 'measured (includes IPv4+UDP headers)'
+                                # it received. overhead_bytes is the UDP payload beyond the file; the 28 byte IPv4+UDP header
+                                # of each datagram is reported separately so both protocols compare at the same layer.
+                                lg = res['log']
+                                datagrams = lg['packets_sent'] + lg['packets_dropped_sim'] + lg['acks_received']
+                                row['ip_header_bytes'] = IP_UDP_HEADER * datagrams
+                                row['overhead_bytes'] = lg['overhead_bytes'] - row['ip_header_bytes']
+                                row['overhead_source'] = 'measured by the UDP client'
+                                row['ip_header_source'] = 'exact (28 bytes per datagram)'
+                            elif proto == 'TCP' and cond in tcp_measured:
+                                row['overhead_bytes'] = tcp_measured[cond]['overhead_bytes']
+                                row['ip_header_bytes'] = tcp_measured[cond]['ip_header_bytes']
+                                row['overhead_source'] = 'measured at a relay (whole TLS stream incl. handshake)'
+                                row['ip_header_source'] = 'estimate (40 bytes per data segment; pure ACK segments not counted)'
                             else:
                                 row['overhead_bytes'] = overhead_estimate(proto, size, sample.name, row['retransmits'] or 0)
                                 row['overhead_source'] = 'estimate (application framing only)'
+                                row['ip_header_bytes'] = ''
+                                row['ip_header_source'] = 'not counted'
                             if not row['hash_ok']:
                                 row['error'] = 'received file missing or SHA-256 differs'
                         rows.append(row)
