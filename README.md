@@ -67,6 +67,16 @@ Add `--resume` to the UDP client. If the transfer is interrupted (client killed,
 
 How it works: with `--resume` the server keeps unfinished data as `received_udp/<fileid>_<name>.part` (`fileid` comes from the file's name, size and SHA-256). On a new START packet the server's ACK says how many bytes it already has, and the client skips those chunks. Every attempt still uses a new random transfer ID, so AES-GCM nonces are never reused. When the SHA-256 matches, the `.part` file becomes `<id>_<name>`; if it doesn't match, the partial is deleted and the next attempt starts clean. The client prints `"resumed_from": <bytes>`. Without `--resume`, behaviour is unchanged and nothing is kept after a failure. Test it with `python -m unittest test_resume -v`; `--abort-after N` stops the client after N data packets to simulate an interruption. Limits: UDP only (TCP resume is not implemented), and `.part` files are not expired automatically.
 
+### Structured logs and measured traffic (UDP)
+
+Add `--log FILE` to `udp-server` or `udp-client` and each one appends JSON lines (one event per line, with a UTC time, `role`, and `event`). Client events: `start`, `retransmit` (with `seq`, `attempt`, `reason`: `simulated_loss`, `timeout`, `bad_ack`...), `resume_offset`, `interruption`, `server_error`, `aborted`, `failed`, `done`. Server events: `session_start`, `session_end` (with `verified`), `packet_rejected` (modified, forged or short packets), `replay_rejected`, `duplicate_start`, `error_sent`, `session_paused`, `session_removed`. Logs contain file names and sizes but never keys or file contents.
+
+The client's final JSON line now also reports measured traffic: `packets_sent`, `acks_received`, `packets_dropped_sim` (packets the simulated link dropped), `wire_bytes` and `overhead_bytes`. A datagram counts as its UDP payload plus 28 bytes (20 IPv4 + 8 UDP header); `overhead_bytes` is everything on the wire except the file bytes sent in that run. `benchmark.py` uses this measured value for UDP. The TCP overhead column is still an estimate of application framing only (no TLS or IP/TCP headers), so the two overhead numbers are NOT yet comparable. Test with `python -m unittest test_logging -v`.
+
+### Competing traffic
+
+`python -m unittest test_competing -v` (about 20 s) runs each main transfer (TCP, then UDP) alone and again while a second TCP transfer runs at the same time under the WiFi condition (30 Mbit/s, 15 ms, 1 % loss). It checks every SHA-256, checks that the main transfer is not starved (at most 3x slower), and prints the slowdown. Limit: conditions are produced by `sleep()` inside each client, so the flows do not share one real bottleneck; the test shows they coexist without corruption, not that they split bandwidth fairly.
+
 ## Step 5: Check received file integrity
 
 ```powershell

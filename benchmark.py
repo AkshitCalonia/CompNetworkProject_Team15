@@ -113,7 +113,8 @@ def summarize(rows, conditions):
                 'goodput_mean_mbps': round(statistics.mean(rates), 3) if rates else '',
                 'goodput_stdev_mbps': round(stdev(rates), 3) if rates else '',
                 'retransmits_mean': round(statistics.mean(r['retransmits'] for r in good), 1) if good and proto == 'UDP' else '',
-                'overhead_est_bytes_mean': round(statistics.mean(r['overhead_est_bytes'] for r in good)) if good else '',
+                'overhead_bytes_mean': round(statistics.mean(r['overhead_bytes'] for r in good)) if good else '',
+                'overhead_source': good[0]['overhead_source'] if good else '',
                 'loss_modelled': 'yes' if proto == 'UDP' and CONDITIONS[cond][2] else 'no',
             })
     base = {s['protocol']: s['time_mean_s'] for s in out if s['condition'] == 'baseline'}
@@ -216,7 +217,7 @@ def main():
                         before = {p: 0 for p in folder.iterdir()} if folder.exists() else {}
                         res = run_client(proto, cond, sample, env, tmp, cert, a.timeout)
                         row = {'rep': rep, 'condition': cond, 'protocol': proto, 'ok': res['ok'], 'seconds': '',
-                               'goodput_mbps': '', 'retransmits': '', 'overhead_est_bytes': '', 'hash_ok': False,
+                               'goodput_mbps': '', 'retransmits': '', 'overhead_bytes': '', 'overhead_source': '', 'hash_ok': False,
                                'error': res.get('error', '')}
                         if res['ok']:
                             secs = res['log']['seconds']
@@ -226,7 +227,14 @@ def main():
                                 'goodput_mbps': round(size * 8 / max(secs, 0.001) / 1e6, 4),
                                 'retransmits': res['log'].get('retransmits', 0) if proto == 'UDP' else '',
                                 'hash_ok': bool(got and sha256(got) == want)})
-                            row['overhead_est_bytes'] = overhead_estimate(proto, size, sample.name, row['retransmits'] or 0)
+                            if proto == 'UDP' and 'overhead_bytes' in res['log']:
+                                # Counted by the client: every datagram it sent (including simulated drops) and every ACK
+                                # it received, with 28 bytes of IPv4+UDP header each, minus the file payload.
+                                row['overhead_bytes'] = res['log']['overhead_bytes']
+                                row['overhead_source'] = 'measured (includes IPv4+UDP headers)'
+                            else:
+                                row['overhead_bytes'] = overhead_estimate(proto, size, sample.name, row['retransmits'] or 0)
+                                row['overhead_source'] = 'estimate (application framing only)'
                             if not row['hash_ok']:
                                 row['error'] = 'received file missing or SHA-256 differs'
                         rows.append(row)
